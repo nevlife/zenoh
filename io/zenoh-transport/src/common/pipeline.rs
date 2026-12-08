@@ -15,7 +15,7 @@ use std::{
     fmt,
     ops::Add,
     sync::{
-        atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering},
         Arc, Mutex, MutexGuard,
     },
     time::{Duration, Instant},
@@ -31,6 +31,7 @@ use zenoh_buffers::{
 use zenoh_codec::{transport::batch::BatchError, WCodec, Zenoh080};
 use zenoh_config::{QueueAllocConf, QueueAllocMode, QueueSizeConf};
 use zenoh_core::zlock;
+use zenoh_link::LinkUnicast;
 use zenoh_protocol::{
     core::Priority,
     network::{NetworkMessageExt, NetworkMessageRef},
@@ -108,6 +109,31 @@ struct AtomicBackoff {
     active: CachePadded<AtomicBool>,
     bytes: CachePadded<AtomicBatchSize>,
     first_write: CachePadded<AtomicMicroSeconds>,
+    // Number of batches in the stage out ring buffer
+    queued: CachePadded<AtomicUsize>,
+}
+
+/// Lets a producer write its batch on the link from its own thread, without waking the
+/// TX task. `busy` is held by whoever writes on the link: the TX task from pull to the
+/// end of the write, or a producer for the duration of a non-blocking write.
+pub(crate) struct DirectTx {
+    busy: AtomicBool,
+    link: LinkUnicast,
+    wait_before_close: Duration,
+}
+
+impl DirectTx {
+    #[inline]
+    fn try_acquire(&self) -> bool {
+        self.busy
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+    }
+
+    #[inline]
+    fn release(&self) {
+        self.busy.store(false, Ordering::Release);
+    }
 }
 
 // Inner structure to link the initial stage with the final stage of the pipeline
@@ -129,6 +155,7 @@ impl StageInOut {
     #[inline]
     fn move_batch(&mut self, batch: BoxedWBatch) {
         let _ = self.s_out_w.push(batch);
+        self.atomic_backoff.queued.fetch_add(1, Ordering::Release);
         self.atomic_backoff.bytes.store(0, Ordering::Relaxed);
         let _ = self.n_out_w.notify();
     }
@@ -287,6 +314,10 @@ struct StageIn {
     batching: bool,
     // used for stop fragment
     batch_config: BatchConfig,
+    // Producers write directly on the link (see DirectTx)
+    direct: bool,
+    // Bytes of the current batch whose notification to the TX task is deferred
+    deferred: Option<BatchSize>,
 }
 
 impl StageIn {
@@ -343,7 +374,11 @@ impl StageIn {
                     let bytes = $batch.len();
                     c_guard.batch = Some($batch);
                     drop(c_guard);
-                    self.s_out.notify(bytes);
+                    if self.direct {
+                        self.deferred = Some(bytes);
+                    } else {
+                        self.s_out.notify(bytes);
+                    }
                     return Ok(true);
                 }
             }};
@@ -458,6 +493,65 @@ impl StageIn {
         Ok(true)
     }
 
+    // Writes the current batch on the link from the calling thread. Returns false when
+    // the TX task has to send it.
+    fn try_direct(&mut self, d: &DirectTx) -> bool {
+        if !d.try_acquire() {
+            return false;
+        }
+        let done = self.write_direct(d);
+        d.release();
+        done
+    }
+
+    fn write_direct(&mut self, d: &DirectTx) -> bool {
+        // Batches waiting in the ring buffer go first, in order: leave them to the TX task.
+        if self.s_out.atomic_backoff.queued.load(Ordering::Acquire) != 0 {
+            return false;
+        }
+        let mut g = zlock!(self.mutex.current);
+        let Some(mut batch) = g.batch.take() else {
+            return true;
+        };
+        if batch.is_empty() {
+            g.batch = Some(batch);
+            return true;
+        }
+        if batch.finalize(None).is_err() {
+            g.batch = Some(batch);
+            return false;
+        }
+        let bytes = batch.as_slice();
+        let mut off = match d.link.try_write(bytes) {
+            Some(Ok(n)) => n,
+            _ => 0,
+        };
+        if off == 0 {
+            g.batch = Some(batch);
+            return false;
+        }
+        // A partial write: the rest must follow at once to keep the stream framed.
+        let deadline = Instant::now() + d.wait_before_close;
+        while off < bytes.len() {
+            match d.link.try_write(&bytes[off..]) {
+                Some(Ok(n)) if n > 0 => off += n,
+                Some(Err(e))
+                    if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_micros(50))
+                }
+                _ => {
+                    tracing::warn!("{}: direct write failed after {} bytes", d.link, off);
+                    break;
+                }
+            }
+        }
+        batch.clear();
+        g.batch = Some(batch);
+        g.reset_pending();
+        true
+    }
+
     #[inline]
     fn push_transport_message(&mut self, msg: TransportMessage) -> bool {
         // Lock the current serialization batch.
@@ -560,8 +654,14 @@ struct StageOutIn {
 
 impl StageOutIn {
     #[inline]
+    fn pull_ring(&mut self) -> Option<BoxedWBatch> {
+        let batch = self.s_out_r.pull()?;
+        self.backoff.atomic.queued.fetch_sub(1, Ordering::Release);
+        Some(batch)
+    }
+
     fn try_pull(&mut self) -> Pull {
-        if let Some(batch) = self.s_out_r.pull() {
+        if let Some(batch) = self.pull_ring() {
             self.backoff.atomic.active.store(false, Ordering::Relaxed);
             return Pull::Some(batch);
         }
@@ -604,12 +704,18 @@ impl StageOutIn {
                 // First try to pull from stage OUT to make sure we are not in the case
                 // where new_bytes == old_bytes are because of two identical serializations
                 if let Some(batch) = self.s_out_r.pull() {
+                    self.backoff.atomic.queued.fetch_sub(1, Ordering::Release);
                     return Pull::Some(batch);
                 }
 
                 // An incomplete (non-empty) batch may be available in the state IN pipeline.
                 g.reset_pending();
                 match g.batch.take() {
+                    // A producer may leave an empty batch after a direct write
+                    Some(batch) if batch.is_empty() => {
+                        g.batch = Some(batch);
+                        return Pull::None;
+                    }
                     Some(batch) => {
                         return Pull::Some(batch);
                     }
@@ -660,7 +766,7 @@ impl StageOut {
     fn drain(&mut self, guard: &mut MutexGuard<'_, Current>) -> Vec<BoxedWBatch> {
         let mut batches = vec![];
         // Empty the ring buffer
-        while let Some(batch) = self.s_in.s_out_r.pull() {
+        while let Some(batch) = self.s_in.pull_ring() {
             batches.push(batch);
         }
         // Take the current batch
@@ -756,6 +862,7 @@ impl TransmissionPipeline {
                 first_write: CachePadded::new(AtomicMicroSeconds::new(
                     LOCAL_EPOCH.elapsed().as_micros() as MicroSeconds,
                 )),
+                queued: CachePadded::new(AtomicUsize::new(0)),
             });
 
             stage_in.push(Mutex::new(StageIn {
@@ -777,6 +884,8 @@ impl TransmissionPipeline {
                 fragbuf: ZBuf::empty(),
                 batching: config.batching_enabled,
                 batch_config: config.batch,
+                direct: false,
+                deferred: None,
             }));
 
             // The stage out for this priority
@@ -794,14 +903,37 @@ impl TransmissionPipeline {
         let producer = TransmissionPipelineProducer {
             stage_in: stage_in.into_boxed_slice().into(),
             status: status.clone(),
+            direct: None,
         };
         let consumer = TransmissionPipelineConsumer {
             stage_out: stage_out.into_boxed_slice(),
             n_out_r: (!link_supports_priority).then_some(n_out_r),
             status,
+            direct: None,
         };
 
         (producer, consumer)
+    }
+
+    /// Lets producers write on `link` from their own thread (see DirectTx). Only for a
+    /// pipeline with a single consumer.
+    pub(crate) fn enable_direct(
+        producer: &mut TransmissionPipelineProducer,
+        consumer: &mut TransmissionPipelineConsumer,
+        link: LinkUnicast,
+        wait_before_close: Duration,
+    ) {
+        assert!(consumer.n_out_r.is_some());
+        let d = Arc::new(DirectTx {
+            busy: AtomicBool::new(false),
+            link,
+            wait_before_close,
+        });
+        for s in producer.stage_in.iter() {
+            zlock!(s).direct = true;
+        }
+        producer.direct = Some(d.clone());
+        consumer.direct = Some(d);
     }
 }
 
@@ -864,6 +996,7 @@ pub(crate) struct TransmissionPipelineProducer {
     // Each priority queue has its own Mutex
     stage_in: Arc<[Mutex<StageIn>]>,
     status: Arc<TransmissionPipelineStatus>,
+    direct: Option<Arc<DirectTx>>,
 }
 
 impl TransmissionPipelineProducer {
@@ -922,6 +1055,15 @@ impl TransmissionPipelineProducer {
             // that means that they would have still been pushed, so we can expect them to
             // be refilled, and they will eventually unset the congested flag.
         }
+        if let Some(bytes) = queue.deferred.take() {
+            let done = match &self.direct {
+                Some(d) if !self.status.is_disabled() => queue.try_direct(d),
+                _ => false,
+            };
+            if !done {
+                queue.s_out.notify(bytes);
+            }
+        }
         Ok(sent)
     }
 
@@ -958,6 +1100,7 @@ pub(crate) struct TransmissionPipelineConsumer {
     stage_out: Box<[StageOut]>,
     n_out_r: Option<Waiter>,
     status: Arc<TransmissionPipelineStatus>,
+    direct: Option<Arc<DirectTx>>,
 }
 
 pub(crate) trait PipelineConsumer {
@@ -965,11 +1108,32 @@ pub(crate) trait PipelineConsumer {
     fn status(&self) -> &TransmissionPipelineStatus;
     fn stage_pull(&mut self) -> Result<(BoxedWBatch, Priority), Option<MicroSeconds>>;
     fn n_out_r(&self) -> &Waiter;
+    #[allow(private_interfaces)]
+    fn direct(&self) -> Option<&Arc<DirectTx>> {
+        None
+    }
+    /// Takes the link for writing; a pulled batch holds it until `release_link`.
+    async fn acquire_link(&self) {
+        if let Some(d) = self.direct() {
+            while !d.try_acquire() {
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+    fn release_link(&self) {
+        if let Some(d) = self.direct() {
+            d.release();
+        }
+    }
     async fn pull(&mut self) -> Option<(BoxedWBatch, Priority)> {
         while !self.status().is_disabled() {
+            self.acquire_link().await;
             let backoff = match self.stage_pull() {
                 Ok(res) => return Some(res),
-                Err(b) => b,
+                Err(b) => {
+                    self.release_link();
+                    b
+                }
             };
             // In case of writing many small messages, `recv_async()` will most likely return immediately.
             // While trying to pull from the queue, the stage_in `lock()` will most likely taken, leading to
@@ -1028,6 +1192,11 @@ impl PipelineConsumer for TransmissionPipelineConsumer {
 
     fn n_out_r(&self) -> &Waiter {
         self.n_out_r.as_ref().unwrap()
+    }
+
+    #[allow(private_interfaces)]
+    fn direct(&self) -> Option<&Arc<DirectTx>> {
+        self.direct.as_ref()
     }
 
     fn refill(&mut self, batch: BoxedWBatch, priority: Priority) {
@@ -1404,6 +1573,7 @@ mod tests {
                         .into_boxed_slice(),
                     n_out_r: None,
                     status,
+                    direct: None,
                 }
             } else {
                 timeout(

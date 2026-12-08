@@ -88,6 +88,11 @@ impl LinkUnicastTrait for LinkUnicastUnixSocketStream {
         })
     }
 
+    fn try_write(&self, buffer: &[u8]) -> Option<std::io::Result<usize>> {
+        // SAFETY: the transport serializes writers of a link, see the transmission pipeline.
+        Some(unsafe { &*self.socket.get() }.try_write(buffer))
+    }
+
     async fn write_all(&self, buffer: &[u8], _priority: Option<Priority>) -> ZResult<()> {
         self.get_mut_socket().write_all(buffer).await.map_err(|e| {
             let e = zerror!("Write error on UnixSocketStream link {}: {}", self, e);

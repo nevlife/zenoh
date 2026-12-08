@@ -95,6 +95,11 @@ pub trait LinkUnicastTrait: Send + Sync {
     async fn close(&self) -> ZResult<()>;
     #[cfg(all(feature = "uring", target_os = "linux"))]
     fn get_fd(&self) -> ZResult<RawFd>;
+    /// Writes without blocking from any thread, outside the async runtime.
+    /// Returns `None` when the link does not support it.
+    fn try_write(&self, _buffer: &[u8]) -> Option<std::io::Result<usize>> {
+        None
+    }
 }
 
 impl Deref for LinkUnicast {

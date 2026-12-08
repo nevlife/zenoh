@@ -135,8 +135,16 @@ impl TransportLinkUnicastUniversal {
         };
 
         // The pipeline
-        let (producer, consumer) =
+        let (mut producer, mut consumer) =
             TransmissionPipeline::make(config, priority_tx, link.link.supports_priorities());
+        if direct_tx_enabled(&link) {
+            TransmissionPipeline::enable_direct(
+                &mut producer,
+                &mut consumer,
+                link.link.clone(),
+                transport.manager.config.wait_before_close,
+            );
+        }
 
         // Use the complete src and dest locators including parameters
         #[cfg(feature = "stats")]
@@ -270,6 +278,18 @@ impl TransportLinkUnicastUniversal {
 /*************************************/
 /*              TASKS                */
 /*************************************/
+// Producers write on a streamed link from their own thread, unless ZENOH_DIRECT_TX=0.
+fn direct_tx_enabled(link: &TransportLinkUnicast) -> bool {
+    #[cfg(feature = "transport_compression")]
+    if link.config.batch.is_compression {
+        return false;
+    }
+    !link.link.supports_priorities()
+        && link.link.is_streamed()
+        && link.link.try_write(&[]).is_some()
+        && std::env::var("ZENOH_DIRECT_TX").map_or(true, |v| v != "0")
+}
+
 async fn tx_task(
     pipeline: TransmissionPipelineConsumer,
     link: &mut TransportLinkUnicastTx,
@@ -333,6 +353,7 @@ async fn write_loop(
                     };
                     debug_assert!(write_priority.is_none() || write_priority == Some(priority));
                     link.send_batch(&mut batch, write_priority).await?;
+                    pipeline.release_link();
                     // inform the latest message tracker that a message has been sent
                     keep_alive_tracker.reset();
 
@@ -350,8 +371,10 @@ async fn write_loop(
                     // the keep_alive period, we need to send a KeepAlive message
                     let message: TransportMessage = KeepAlive.into();
 
+                    pipeline.acquire_link().await;
                     #[allow(unused_variables)] // Used when stats feature is enabled
                     let n = link.send(&message, Some(Priority::Control)).await?;
+                    pipeline.release_link();
 
                     #[cfg(feature = "stats")]
                     {
@@ -508,16 +531,22 @@ async fn read_loop<F: Fn() -> Box<[u8]>>(
         link: &mut TransportLinkUnicastRx,
         priority: Option<Priority>,
         pool: &RecyclingObjectPool<Box<[u8]>, F>,
+        carry: &mut Vec<u8>,
     ) -> ZResult<RBatch<ZSlice>> {
         let batch = link
-            .recv_batch(|| pool.try_take().unwrap_or_else(|| pool.alloc()), priority)
+            .recv_batch_buffered(
+                || pool.try_take().unwrap_or_else(|| pool.alloc()),
+                priority,
+                carry,
+            )
             .await?;
         Ok(batch)
     }
 
+    let mut carry = Vec::new();
     loop {
         tokio::select! {
-            batch = read(link, priority, pool) => {
+            batch = read(link, priority, pool, &mut carry) => {
                 let batch = batch?;
                 lease_tracker.reset();
                 #[cfg(feature = "stats")]

@@ -20,7 +20,7 @@ use zenoh_protocol::{
     core::{Priority, PriorityRange, Reliability},
     transport::{BatchSize, Close, OpenAck, TransportMessage},
 };
-use zenoh_result::{zerror, ZResult};
+use zenoh_result::{bail, zerror, ZResult};
 
 use crate::common::batch::{BatchConfig, Decode, Encode, Finalize, RBatch, WBatch};
 #[cfg(feature = "shared-memory")]
@@ -318,6 +318,66 @@ impl TransportLinkUnicastRx {
 
         // tracing::trace!("RBatch: {:?}", batch);
 
+        Ok(batch)
+    }
+
+    /// Like `recv_batch`, but on a streamed link the first read takes up to 4 KiB, so a
+    /// small batch costs one read instead of two. Bytes of the following batches read with
+    /// it are kept in `carry`, which must be passed to the next call on this link.
+    pub async fn recv_batch_buffered<C, T>(
+        &mut self,
+        buff: C,
+        priority: Option<Priority>,
+        carry: &mut Vec<u8>,
+    ) -> ZResult<RBatch<ZSlice>>
+    where
+        C: Fn() -> T + Copy,
+        T: AsMut<[u8]> + ZSliceBuffer + 'static,
+    {
+        const ERR: &str = "Read error from link: ";
+        const PEEK: usize = 4096;
+        const LEN: usize = BatchSize::MIN.to_le_bytes().len();
+
+        if !self.link.is_streamed() {
+            return self.recv_batch(buff, priority).await;
+        }
+        let mut into = (buff)();
+        let end = {
+            let buf = into.as_mut();
+            let peek = PEEK.min(buf.len());
+            let mut have = carry.len();
+            if have > peek {
+                bail!("{ERR}{self}. Invalid carried bytes.");
+            }
+            buf[..have].copy_from_slice(carry);
+            carry.clear();
+            while have < LEN {
+                let n = self.link.read(&mut buf[have..peek], priority).await?;
+                if n == 0 {
+                    bail!("{ERR}{self}. Link closed.");
+                }
+                have += n;
+            }
+            let mut len = BatchSize::MIN.to_le_bytes();
+            len.copy_from_slice(&buf[..LEN]);
+            let end = LEN + BatchSize::from_le_bytes(len) as usize;
+            if end > buf.len() {
+                bail!("{ERR}{self}. Invalid batch length or buffer size.");
+            }
+            if have > end {
+                carry.extend_from_slice(&buf[end..have]);
+            } else if have < end {
+                self.link.read_exact(&mut buf[have..end], priority).await?;
+            }
+            end
+        };
+
+        let buffer = ZSlice::new(Arc::new(into), 0, end)
+            .map_err(|_| zerror!("{ERR}{self}. ZSlice index(es) out of bounds"))?;
+        let mut batch = RBatch::new(self.config.batch, buffer);
+        batch
+            .initialize(buff)
+            .map_err(|e| zerror!("{ERR}{self}. {e}."))?;
         Ok(batch)
     }
 

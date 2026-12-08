@@ -1109,10 +1109,13 @@ impl Runtime {
             .map(|e| e.to_locator())
             .collect::<HashSet<_>>();
 
-        let locators = scouted_locators
+        let mut locators = scouted_locators
             .iter()
             .filter(|l| !configured_locators.contains(l))
             .collect::<Vec<&Locator>>();
+        // A peer lists its locators in no fixed order. Try a Unix socket first: it only
+        // connects on the same host, where it is cheaper than TCP, and fails at once elsewhere.
+        locators.sort_by_key(|l| l.protocol().as_str() != "unixsock-stream");
 
         if locators.is_empty() {
             tracing::debug!(
